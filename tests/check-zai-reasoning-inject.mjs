@@ -177,6 +177,31 @@ try {
   streamController.close();
   assert.equal(new TextDecoder().decode((await reader.read()).value), 'data: last\n\n');
   assert.equal((await reader.read()).done, true);
+  stops.pop()();
+  upstreamOverride = null;
+  const file = configDir + '/zai-reasoning-inject.json';
+  for (const invalid of ['{', 'null', '[]', '{"http://example.org/responses":true}',
+    '{"https://example.org/models":true}', JSON.stringify({[dest]: 'false'})]) {
+    writeFileSync(file, invalid);
+    assert.throws(() => install(ctx, {fetch: fakeFetch}), /zai-reasoning-inject.json/);
+    assert.equal(rewriters.length, 0);
+  }
+  const a = 'https://one.example/v1/responses';
+  const b = 'https://two.example:8443/v1/responses';
+  const c = 'https://one.example/custom/responses';
+  writeFileSync(file, JSON.stringify({[dest]: false, [a]: true, [b]: true, [c]: true}));
+  install(ctx, {fetch: fakeFetch});
+  assert.equal((await send(dest, req)).direct, true);
+  assert.equal(globalThis[TRANSFORMS].get('zai-reasoning-inject')(bytes, '/api/v1/responses'), bytes);
+  captureActive = true;
+  seen = [];
+  const targets = [a + '?x=1&x=2', b, c];
+  const replies = await Promise.all(targets.map(url => send(url, req)));
+  assert.deepEqual(seen.map(x => x.url).sort(), [...targets].sort());
+  for (const x of seen) assert.deepEqual(x.body.input, [user('Hi '), ...R('supplied plan')]);
+  assert.notEqual(new URL(replies[0].url).pathname, new URL(replies[1].url).pathname);
+  assert.equal((await fetch(replies[0].url.replace('/v1/', '/custom/'), {method: 'POST'})).status, 403);
+  assert.equal((await send('https://two.example/v1/responses', req)).direct, true);
   console.log('PASS');
 } finally {
   for (const s of stops) s();

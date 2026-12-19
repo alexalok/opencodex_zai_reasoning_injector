@@ -1,4 +1,4 @@
-// OpenCodex plugin: synthetic reasoning for Z.AI Responses requests.
+// OpenCodex plugin: synthetic reasoning for configured Responses requests.
 //
 // User messages may carry <reasoning>TEXT</reasoning>. Every such block is removed from every
 // user message before the request leaves the proxy, and re-injected on every request that
@@ -8,15 +8,16 @@
 // later turn gets its blocks as a reasoning item inserted just before it. This supplies context;
 // it does not guarantee continuation of that text.
 //
-// Upstream hooks can only change URL and headers, so Z.AI Responses sends are routed through a
+// Upstream hooks can only change URL and headers, so configured Responses sends are routed through a
 // loopback relay in this process that rewrites the JSON body and forwards it over TLS. Create
 // $OPENCODEX_HOME/zai-reasoning-inject.disabled to bypass the relay without a restart.
-import {existsSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 
-const HOST = 'api.z.ai';
+
 const PATH = '/api/v1/responses';
+const ZAI = 'https://api.z.ai' + PATH;
 const MAX = 64 * 1024 * 1024;
 // Some clients escape the tags as Markdown (\<reasoning>...\</reasoning>); the backslashes go too.
 const TAG = /\\?<reasoning>([\s\S]*?)\\?<\/reasoning>/g;
@@ -98,26 +99,57 @@ export function transformResponsesBody(body) {
 
 /** Byte-level transform registered for relays. Unparseable or unchanged bodies pass through. */
 export function transformBytes(bytes, path) {
-  if (path !== PATH || !bytes?.length) return bytes;
+  return path === PATH ? rewriteBytes(bytes) : bytes;
+}
+
+function rewriteBytes(bytes) {
+  if (!bytes?.length) return bytes;
   try {
     const out = transformResponsesBody(JSON.parse(new TextDecoder().decode(bytes)));
     return out ? new TextEncoder().encode(JSON.stringify(out)) : bytes;
   } catch { return bytes; }
 }
 
+// Bind each random relay path to one configured destination. Never accept
+// an upstream host from the loopback request, even for identical API paths.
+function loadRoutes(configDir) {
+  const file = join(configDir, 'zai-reasoning-inject.json');
+  let settings;
+  try {
+    settings = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error('Cannot read or parse zai-reasoning-inject.json');
+    settings = {[ZAI]: true};
+  }
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings))
+    throw new Error('Expected an endpoint map in zai-reasoning-inject.json');
+  const byEndpoint = new Map();
+  const byPath = new Map();
+  for (const [endpoint, enabled] of Object.entries(settings)) {
+    let url;
+    try { url = new URL(endpoint); } catch {}
+    if (typeof enabled !== 'boolean' || url?.protocol !== 'https:'
+        || endpoint !== url.origin + url.pathname || !url.pathname.endsWith('/responses'))
+      throw new Error('Expected canonical HTTPS /responses URLs and boolean values in zai-reasoning-inject.json');
+    if (!enabled) continue;
+    const path = '/' + randomBytes(32).toString('hex') + url.pathname;
+    byEndpoint.set(endpoint, path);
+    byPath.set(path, endpoint);
+  }
+  return {byEndpoint, byPath};
+}
+
 export function install(ctx, net = {fetch}) {
+  const {byEndpoint, byPath} = loadRoutes(ctx.configDir);
   const disabledFile = join(ctx.configDir, 'zai-reasoning-inject.disabled');
-  const transform = (bytes, path) => existsSync(disabledFile) ? bytes : transformBytes(bytes, path);
+  const transform = (bytes, path) => !byEndpoint.has(ZAI) || existsSync(disabledFile) ? bytes : transformBytes(bytes, path);
   const transforms = globalThis[TRANSFORMS] ??= new Map();
   transforms.set('zai-reasoning-inject', transform);
-  const permit = randomBytes(32).toString('hex');
-  const prefix = '/' + permit;
   const server = Bun.serve({hostname: '127.0.0.1', port: 0, idleTimeout: 0, maxRequestBodySize: MAX,
     async fetch(req) {
       const url = new URL(req.url);
-      if (!url.pathname.startsWith(prefix + '/') || req.method !== 'POST') return new Response(null, {status: 403});
-      const path = url.pathname.slice(prefix.length);
-      if (path !== PATH) return new Response(null, {status: 403});
+      const endpoint = byPath.get(url.pathname);
+      if (!endpoint || req.method !== 'POST') return new Response(null, {status: 403});
       // Enforce the limit while reading, including chunked requests.
       let body;
       try {
@@ -144,19 +176,22 @@ export function install(ctx, net = {fetch}) {
       headers.delete('host');
       headers.delete('content-length');
       headers.set('accept-encoding', 'identity');
-      if (!req.headers.get('content-encoding')) body = transform(body, path);
+      if (!req.headers.get('content-encoding') && !existsSync(disabledFile)) body = rewriteBytes(body);
       if (body.byteLength > MAX) return new Response(null, {status: 413});
       try {
-        const res = await net.fetch('https://' + HOST + path + url.search, {method: 'POST', headers, body, redirect: 'manual', signal: req.signal, decompress: false});
+        const res = await net.fetch(endpoint + url.search, {method: 'POST', headers, body, redirect: 'manual', signal: req.signal, decompress: false});
         return new Response(res.body, {status: res.status, statusText: res.statusText, headers: forwardHeaders(res.headers)});
       } catch { return new Response(null, {status: 502}); }
     }});
   const unregister = ctx.registerUpstreamRewriter(t => {
     if (t.transport !== 'http') return;
     const u = new URL(t.url);
-    if (u.protocol !== 'https:' || u.hostname !== HOST || u.port || u.username || u.password || u.hash || u.pathname !== PATH) return;
-    if (globalThis[CAPTURE_ACTIVE]?.() || existsSync(disabledFile)) return;
-    t.url = 'http://127.0.0.1:' + server.port + prefix + u.pathname + u.search;
+    if (u.protocol !== 'https:' || u.username || u.password || u.hash) return;
+    const endpoint = u.origin + u.pathname;
+    const path = byEndpoint.get(endpoint);
+    if (!path || existsSync(disabledFile)) return;
+    if (endpoint === ZAI && globalThis[CAPTURE_ACTIVE]?.()) return;
+    t.url = 'http://127.0.0.1:' + server.port + path + u.search;
   });
   ctx.onShutdown(() => {
     unregister?.();

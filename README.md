@@ -1,8 +1,8 @@
-# OpenCodex Z.AI reasoning injector
+# OpenCodex reasoning injector
 
 An experimental, server-side [OpenCodex](https://github.com/lidge-jun/opencodex)
 plugin that turns `<reasoning>...</reasoning>` blocks in a user prompt into
-synthetic reasoning context for Z.AI's Responses API. It is intended for
+synthetic reasoning context for compatible Responses API providers. It is intended for
 experiments with supplied reasoning context, not guaranteed control over a
 model's private reasoning or a way to resume reasoning mid-sentence.
 
@@ -13,9 +13,9 @@ models, providers, and runtimes are not covered by these compatibility claims.
 
 ## How it works
 
-Only HTTP sends to `https://api.z.ai/api/v1/responses` are redirected. The relay
-accepts only POST requests to that exact path behind a random 256-bit path token.
-The token changes on each plugin installation. Queries are preserved.
+The plugin redirects HTTP sends to enabled endpoints. Each endpoint gets its
+own random 256-bit token at startup. The relay accepts only POST requests to
+the matching token and path. Queries are preserved.
 
 1. Remove every complete, case-sensitive `<reasoning>...</reasoning>` block from
    every user-role message's string content or `input_text`/`text` parts. A backslash
@@ -41,8 +41,8 @@ developer messages, is preserved. The original parsed object is not mutated.
 
 OpenCodex's `ctx.registerUpstreamRewriter(fn)` can change URLs and headers but not
 request bodies. The plugin therefore starts an ephemeral `Bun.serve` relay on
-`127.0.0.1`, transforms the body there, and forwards it over TLS to the fixed
-Z.AI endpoint. Authentication and other end-to-end headers are forwarded;
+`127.0.0.1`, transforms the body there, and forwards it over TLS to the original
+configured endpoint. Authentication and other end-to-end headers are forwarded;
 hop-by-hop headers and fields named by `Connection` are removed. Request
 `Host` and `Content-Length` are recalculated. Redirects are not followed.
 Responses, including SSE, are streamed without buffering the complete reply.
@@ -52,8 +52,8 @@ Responses, including SSE, are streamed without buffering the complete reply.
 Install OpenCodex separately; its npm package is
 [`@bitkyc08/opencodex`](https://www.npmjs.com/package/@bitkyc08/opencodex).
 Use the configuration directory of the OpenCodex process that sends requests to
-Z.AI. **With OpenCodex Link, install this plugin on the hub that actually connects
-to `api.z.ai`; installing only on the Link client will not affect hub sends.**
+your providers. **With OpenCodex Link, install this plugin on the hub that actually connects
+to those providers; installing only on the Link client will not affect hub sends.**
 
 Run the following from this repository as the OS user that runs OpenCodex, with
 `OPENCODEX_HOME` set to that process's configuration directory:
@@ -77,9 +77,34 @@ again under the same user and configuration. OpenCodex loads trusted `*.mjs`
 files from `$OPENCODEX_HOME/plugins/` at startup. No live restart is performed by
 this repository's scripts.
 
+## Provider settings
+
+Without a config file, only Z.AI is enabled. To choose any number of providers,
+create `$OPENCODEX_HOME/zai-reasoning-inject.json` beside the plugins directory.
+
+```json
+{
+  "https://api.z.ai/api/v1/responses": true,
+  "https://gateway.example.com/v1/responses": true,
+  "https://other.example.com:8443/custom/responses": false
+}
+```
+
+Replace example URLs with exact HTTPS request URLs ending in `/responses`.
+Use lowercase hosts and omit default port 443, credentials, queries and fragments.
+The file replaces the default list. Set an endpoint to `true` to enable it or
+`false` to bypass it. Missing entries bypass injection. An empty object disables
+all endpoints. Restart OpenCodex to apply changes. Invalid config prevents plugin
+setup. Bypassed requests can send tags as ordinary prompt text.
+
+OpenCodex's server plugin API has no provider settings UI hook or provider ID
+on upstream sends. Providers sharing an endpoint share its setting. Each enabled
+provider receives the same synthetic items and may reject or ignore them.
+Only Z.AI has been tested with a real model.
+
 ## Usage
 
-Configure OpenCodex to send Responses requests to Z.AI, start a fresh conversation,
+Configure OpenCodex to send Responses requests to an enabled endpoint, start a fresh conversation,
 and include a block in your user message:
 
 ```text
@@ -109,7 +134,7 @@ The upstream input contains the cleaned user prompt and then:
 ]
 ```
 
-The plugin does not hide this text from Z.AI. Blocks are sent as
+The plugin does not hide this text from the provider. Blocks are sent as
 reasoning context; treat them as provider-bound prompt data, not secrets.
 
 ## Disable or remove
@@ -151,8 +176,7 @@ the Responses API, not guarantees of future provider behavior:
   earlier reply, the model usually followed the visible reply (1/6 followed the
   reasoning).
 
-The plugin does not handle Chat Completions, WebSockets, alternate provider
-hosts/paths, compressed request bodies, or string-valued `input`. Invalid JSON
+The plugin does not handle Chat Completions, WebSockets, compressed request bodies, or string-valued `input`. Invalid JSON
 passes through unchanged. Encoded bodies pass through with their encoding
 header intact. In those cases tags are **not** stripped. Unterminated tags and
 other capitalization are ordinary text. Stateful requests using
@@ -175,7 +199,7 @@ can coordinate using:
   `zai-reasoning-inject` byte transform. Call it with `(Uint8Array, pathname)`
   and forward its returned bytes. Pass `/api/v1/responses` as the pathname.
 - `Symbol.for('opencodex.zai.captureActive')`: a function returning `true` while
-  that relay owns Z.AI forwarding. The injector's URL rewriter then steps aside.
+  that relay owns Z.AI forwarding. The injector's URL rewriter then steps aside for Z.AI only.
 
 The capture relay must apply registered transforms itself and manage its own
 transport/security rules. The injector's kill switch disables its transform,
